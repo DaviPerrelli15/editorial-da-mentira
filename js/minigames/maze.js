@@ -15,9 +15,115 @@
     [0, -1],
   ];
   var KEY_DIR = { ArrowUp: "up", w: "up", W: "up", ArrowDown: "down", s: "down", S: "down", ArrowLeft: "left", a: "left", A: "left", ArrowRight: "right", d: "right", D: "right" };
-  var CELL = 24; // resolução interna do canvas por célula (o CSS escala)
+  var CELL = 24; // unidade da jogabilidade (velocidade, colisão e cone em "células" de 24)
+  var SCALE = 3; // o desenho sai 3x maior: 72 px por célula, pra pixel art ficar nítida
+  var T = CELL * SCALE;
 
   var canvas, ctx, cfg, grid, cols, rows, player, guards, game, held, drag;
+
+  /* ---------- arte (img/labirinto/) ----------
+     Personagens: faixa de 9 quadros 72x88, virados pra direita:
+     0 frente parado · 1 frente passo A · 2 frente passo B · 3 costas parado · 4 costas A ·
+     5 costas B · 6 lado parado · 7 lado A · 8 lado B. A esquerda é o lado espelhado.  */
+  var FW = 72;
+  var FH = 88;
+  var ART_FILES = {
+    jornalista: "img/labirinto/jornalista.webp",
+    guarda: "img/labirinto/guarda.webp",
+    delegado: "img/labirinto/delegado.webp",
+    chao: "img/labirinto/chao.webp",
+    concreto: "img/labirinto/parede-concreto.webp",
+    borda: "img/labirinto/parede-borda.webp",
+    face: "img/labirinto/parede-face.webp",
+  };
+  var FLOOR_ASPHALT = 14; // chao.webp: 14 pisos de asfalto e depois 6 de pedra
+  var FLOOR_STONE = 6;
+  var FACE_H = 31; // parede-face.webp: 5 faces de tijolo de 31 px empilhadas
+  var FACE_WEIGHTS = [0.55, 0.22, 0.09, 0.07, 0.07]; // lisa, lisa 2, cano, quebrada, musgo
+  var WALK = [1, 0, 2, 0]; // ciclo de passo: A, parado, B, parado
+  var art = null; // arte pronta pra partida atual (null = desenho reserva)
+  var artPromise = null;
+  var bg = null; // labirinto fixo (chão + paredes + saída), desenhado 1 vez por partida
+  var exitGlow = null;
+
+  function makeCanvas(w, h) {
+    var c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    var cx = c.getContext("2d");
+    cx.imageSmoothingEnabled = false;
+    return { canvas: c, ctx: cx };
+  }
+  /* carrega tudo uma vez; se algo falhar ou demorar, a partida usa o desenho reserva */
+  function loadArt() {
+    if (artPromise) return artPromise;
+    var keys = Object.keys(ART_FILES);
+    var loads = keys.map(function (key) {
+      return new Promise(function (ok, fail) {
+        var img = new Image();
+        img.onload = function () {
+          ok(img);
+        };
+        img.onerror = fail;
+        img.src = ART_FILES[key];
+      });
+    });
+    var timeout = new Promise(function (ok) {
+      setTimeout(function () {
+        ok(null);
+      }, 6000);
+    });
+    artPromise = Promise.race([Promise.all(loads), timeout])
+      .then(function (imgs) {
+        if (!imgs) return null;
+        var a = {};
+        keys.forEach(function (key, i) {
+          a[key] = imgs[i];
+        });
+        ["jornalista", "guarda", "delegado"].forEach(function (key) {
+          a[key + "Left"] = mirrorStrip(a[key]);
+        });
+        a.bordaL = rotated(a.borda, -1);
+        a.bordaR = rotated(a.borda, 1);
+        return a;
+      })
+      .catch(function () {
+        return null;
+      })
+      .then(function (a) {
+        if (!a) artPromise = null; // tenta de novo na próxima partida
+        return a;
+      });
+    return artPromise;
+  }
+  /* espelha cada quadro no próprio lugar (a ordem dos quadros na faixa continua a mesma) */
+  function mirrorStrip(img) {
+    var m = makeCanvas(img.width, img.height);
+    for (var i = 0; i < Math.floor(img.width / FW); i++) {
+      m.ctx.save();
+      m.ctx.translate((i + 1) * FW, 0);
+      m.ctx.scale(-1, 1);
+      m.ctx.drawImage(img, i * FW, 0, FW, FH, 0, 0, FW, FH);
+      m.ctx.restore();
+    }
+    return m.canvas;
+  }
+  /* faixa da borda (72x8) em pé: dir -1 = parte clara virada pra esquerda, 1 = pra direita */
+  function rotated(img, dir) {
+    var r = makeCanvas(img.height, img.width);
+    r.ctx.translate(img.height / 2, img.width / 2);
+    r.ctx.rotate((dir * Math.PI) / 2);
+    r.ctx.drawImage(img, -img.width / 2, -img.height / 2);
+    return r.canvas;
+  }
+  function pickWeighted(weights) {
+    var x = Math.random();
+    for (var i = 0; i < weights.length; i++) {
+      x -= weights[i];
+      if (x <= 0) return i;
+    }
+    return 0;
+  }
 
   function isWall(px, py) {
     var c = Math.floor(px / CELL);
@@ -215,8 +321,258 @@
     if (pc[0] === cols - 2 && pc[1] === rows - 2) end(true, "Você chegou ao esconderijo. Ninguém te viu.");
   }
 
-  /* ---------- desenho ---------- */
-  function draw() {
+  /* ---------- desenho com a arte (pixel art em 72 px por célula) ---------- */
+  function isFloorCell(x, y) {
+    return y >= 0 && x >= 0 && y < rows && x < cols && !grid[y][x];
+  }
+  /* labirinto fixo: chão, paredes, sombras e saída num canvas separado (1 vez por partida) */
+  function buildBackground() {
+    var b = makeCanvas(cols * T, rows * T);
+    var c = b.ctx;
+    // calçadas de pedra em 2 ou 3 trechos; o resto é asfalto com pisos sorteados e girados
+    var plazas = [];
+    for (var p = 0; p < 2 + Math.floor(Math.random() * 2); p++) {
+      plazas.push({ x: 1 + Math.floor(Math.random() * (cols - 5)), y: 1 + Math.floor(Math.random() * (rows - 5)), w: 3 + Math.floor(Math.random() * 2), h: 2 + Math.floor(Math.random() * 2) });
+    }
+    var inPlaza = function (x, y) {
+      return plazas.some(function (q) {
+        return x >= q.x && x < q.x + q.w && y >= q.y && y < q.y + q.h;
+      });
+    };
+    for (var y = 0; y < rows; y++)
+      for (var x = 0; x < cols; x++) {
+        if (grid[y][x]) continue;
+        var stone = inPlaza(x, y);
+        var idx = stone ? FLOOR_ASPHALT + Math.floor(Math.random() * FLOOR_STONE) : Math.floor(Math.random() * FLOOR_ASPHALT);
+        c.save();
+        c.translate(x * T + T / 2, y * T + T / 2);
+        if (!stone) c.rotate((Math.floor(Math.random() * 4) * Math.PI) / 2);
+        c.drawImage(art.chao, idx * T, 0, T, T, -T / 2, -T / 2, T, T);
+        c.restore();
+      }
+    // noite: escurece o chão e põe sombra embaixo e dos lados das paredes
+    c.fillStyle = "rgba(6, 9, 22, 0.42)";
+    c.fillRect(0, 0, cols * T, rows * T);
+    for (y = 0; y < rows; y++)
+      for (x = 0; x < cols; x++) {
+        if (grid[y][x]) continue;
+        var px = x * T;
+        var py = y * T;
+        if (!isFloorCell(x, y - 1)) {
+          var g = c.createLinearGradient(0, py, 0, py + 22);
+          g.addColorStop(0, "rgba(0, 0, 0, 0.55)");
+          g.addColorStop(1, "rgba(0, 0, 0, 0)");
+          c.fillStyle = g;
+          c.fillRect(px, py, T, 22);
+        }
+        c.fillStyle = "rgba(0, 0, 0, 0.28)";
+        if (!isFloorCell(x - 1, y)) c.fillRect(px, py, 6, T);
+        if (!isFloorCell(x + 1, y)) c.fillRect(px + T - 4, py, 4, T);
+      }
+    // paredes: topo de concreto, beirada clara virada pro corredor e face de tijolo embaixo
+    var conc = makeCanvas(T * 2, T * 2);
+    for (var k = 0; k < 4; k++) conc.ctx.drawImage(art.concreto, k * T, 0, T, T, (k % 2) * T, Math.floor(k / 2) * T, T, T);
+    var concPattern = c.createPattern(conc.canvas, "repeat");
+    for (y = 0; y < rows; y++)
+      for (x = 0; x < cols; x++) {
+        if (!grid[y][x]) continue;
+        px = x * T;
+        py = y * T;
+        var faceBelow = isFloorCell(x, y + 1);
+        var topH = faceBelow ? T - FACE_H : T;
+        c.fillStyle = concPattern;
+        c.fillRect(px, py, T, topH);
+        if (isFloorCell(x, y - 1)) c.drawImage(art.borda, px, py, T, 8);
+        if (isFloorCell(x - 1, y)) c.drawImage(art.bordaL, 0, 0, 8, Math.min(T, topH), px, py, 8, topH);
+        if (isFloorCell(x + 1, y)) c.drawImage(art.bordaR, 0, 0, 8, Math.min(T, topH), px + T - 8, py, 8, topH);
+        if (faceBelow) {
+          c.drawImage(art.face, 0, pickWeighted(FACE_WEIGHTS) * FACE_H, T, FACE_H, px, py + topH, T, FACE_H);
+          c.fillStyle = "rgba(0, 0, 0, 0.55)";
+          if (isFloorCell(x - 1, y)) c.fillRect(px, py + topH, 2, FACE_H);
+          if (isFloorCell(x + 1, y)) c.fillRect(px + T - 2, py + topH, 2, FACE_H);
+        }
+      }
+    c.fillStyle = "rgba(4, 6, 16, 0.16)";
+    c.fillRect(0, 0, cols * T, rows * T);
+    // vinheta: bordas mais escuras, centro um pouco mais aberto
+    var vig = c.createRadialGradient(cols * T * 0.5, rows * T * 0.5, rows * T * 0.35, cols * T * 0.5, rows * T * 0.5, cols * T * 0.62);
+    vig.addColorStop(0, "rgba(0, 0, 0, 0)");
+    vig.addColorStop(1, "rgba(0, 0, 0, 0.45)");
+    c.fillStyle = vig;
+    c.fillRect(0, 0, cols * T, rows * T);
+    drawExit(c);
+    bg = b.canvas;
+    // brilho da saída, desenhado por cima a cada quadro com intensidade pulsando
+    var glow = makeCanvas(T * 3, T * 3);
+    var gg = glow.ctx.createRadialGradient(T * 1.5, T * 1.5, 0, T * 1.5, T * 1.5, T * 1.5);
+    gg.addColorStop(0, "rgba(40, 255, 140, 0.55)");
+    gg.addColorStop(1, "rgba(40, 255, 140, 0)");
+    glow.ctx.fillStyle = gg;
+    glow.ctx.fillRect(0, 0, T * 3, T * 3);
+    exitGlow = glow.canvas;
+  }
+  /* esconderijo verde + placa "SAÍDA" em neon verde, tudo desenhado por código */
+  function roundRect(c, x, y, w, h, r) {
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+  function drawExit(c) {
+    var x0 = (cols - 2) * T;
+    var y0 = (rows - 2) * T;
+    c.save();
+    c.fillStyle = "#0b2a1b";
+    c.strokeStyle = "#1fd67a";
+    c.lineWidth = 3;
+    c.shadowColor = "#1fd67a";
+    c.shadowBlur = 18;
+    roundRect(c, x0 + 10, y0 + 14, T - 20, T - 22, 8);
+    c.fill();
+    c.stroke();
+    c.shadowBlur = 0;
+    // porta de alçapão: tábuas e puxador
+    c.strokeStyle = "rgba(31, 214, 122, 0.55)";
+    c.lineWidth = 2;
+    for (var i = 1; i < 4; i++) {
+      c.beginPath();
+      c.moveTo(x0 + 14, y0 + 14 + (i * (T - 22)) / 4);
+      c.lineTo(x0 + T - 14, y0 + 14 + (i * (T - 22)) / 4);
+      c.stroke();
+    }
+    c.fillStyle = "#7dffbe";
+    c.fillRect(x0 + T / 2 - 5, y0 + T / 2 + 2, 10, 4);
+    // placa neon
+    var sw = 84;
+    var sh = 30;
+    var sx = x0 + (T - sw) / 2;
+    var sy = y0 - 16;
+    c.fillStyle = "#04140c";
+    c.strokeStyle = "#39ff9a";
+    c.lineWidth = 2.5;
+    c.shadowColor = "#39ff9a";
+    c.shadowBlur = 14;
+    roundRect(c, sx, sy, sw, sh, 5);
+    c.fill();
+    c.stroke();
+    c.font = "800 22px 'Barlow Condensed', 'Arial Narrow', sans-serif";
+    c.textAlign = "center";
+    c.textBaseline = "middle";
+    c.fillStyle = "#c8ffe0";
+    c.shadowBlur = 10;
+    c.fillText("SAÍDA", sx + sw / 2, sy + sh / 2 + 1);
+    c.shadowBlur = 0;
+    c.restore();
+  }
+
+  function drawArt(now) {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.drawImage(bg, 0, 0);
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.45 + 0.25 * Math.sin(now / 320);
+    ctx.drawImage(exitGlow, (cols - 3.5) * T, (rows - 3.5) * T);
+    ctx.globalAlpha = 1;
+    // cones de luz (mesma geometria da regra de visão), em coordenadas do jogo
+    ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
+    guards.forEach(drawLightCone);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = "source-over";
+    // personagens de cima pra baixo, pra quem está mais embaixo ficar na frente
+    var actors = guards.map(function (g) {
+      return { who: g, y: g.y };
+    });
+    actors.push({ who: player, y: player.y });
+    actors.sort(function (a, b) {
+      return a.y - b.y;
+    });
+    actors.forEach(function (a) {
+      if (a.who === player) drawActor(player, art.jornalista, art.jornalistaLeft, player.r, null);
+      else drawActor(a.who, a.who.delegado ? art.delegado : art.guarda, a.who.delegado ? art.delegadoLeft : art.guardaLeft, CELL * 0.3, a.who);
+    });
+  }
+  function drawLightCone(g) {
+    var range = cfg.visionRange * CELL;
+    ctx.beginPath();
+    ctx.moveTo(g.x, g.y);
+    for (var i = 0; i <= 24; i++) {
+      var a = g.va - cfg.visionFov / 2 + (cfg.visionFov * i) / 24;
+      var r = 0;
+      while (r < range && !isWall(g.x + Math.cos(a) * r, g.y + Math.sin(a) * r)) r += 3;
+      ctx.lineTo(g.x + Math.cos(a) * r, g.y + Math.sin(a) * r);
+    }
+    ctx.closePath();
+    var chase = g.mode === "chase";
+    var light = ctx.createRadialGradient(g.x, g.y, CELL * 0.2, g.x, g.y, range);
+    light.addColorStop(0, chase ? "rgba(255, 70, 55, 0.62)" : "rgba(255, 205, 95, 0.58)");
+    light.addColorStop(0.55, chase ? "rgba(235, 40, 35, 0.3)" : "rgba(255, 176, 60, 0.28)");
+    light.addColorStop(1, chase ? "rgba(200, 20, 20, 0)" : "rgba(255, 150, 40, 0)");
+    ctx.globalCompositeOperation = "lighter";
+    ctx.fillStyle = light;
+    ctx.fill();
+  }
+  /* sprite virado pra direção do movimento; parado = quadro parado, andando = ciclo de passos */
+  function drawActor(o, strip, stripLeft, footR, guard) {
+    var mx = o.x - (o.lx === undefined ? o.x : o.lx);
+    var my = o.y - (o.ly === undefined ? o.y : o.ly);
+    var moved = Math.hypot(mx, my);
+    o.lx = o.x;
+    o.ly = o.y;
+    if (guard) {
+      // guarda olha pra onde anda (dx, dy), o mesmo lado do cone
+      o.face = guard.dx > 0 ? "right" : guard.dx < 0 ? "left" : guard.dy < 0 ? "up" : "down";
+    } else if (Math.max(Math.abs(mx), Math.abs(my)) > 0.25) {
+      // só vira com movimento de verdade: um deslize mínimo na parede não muda o lado
+      o.face = Math.abs(mx) >= Math.abs(my) ? (mx > 0 ? "right" : "left") : my > 0 ? "down" : "up";
+    }
+    var face = o.face || "down";
+    o.anim = (o.anim || 0) + moved;
+    var walking = moved > 0.05;
+    var step = walking ? WALK[Math.floor(o.anim / 11) % 4] : 0;
+    var base = face === "down" ? 0 : face === "up" ? 3 : 6;
+    var src = face === "left" ? stripLeft : strip;
+    var footX = Math.round(o.x * SCALE);
+    var footY = Math.round((o.y + footR) * SCALE);
+    // sombra no chão (o delegado ganha um aro dourado pra ser reconhecido de longe)
+    ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
+    ctx.beginPath();
+    ctx.ellipse(footX, footY - 2, 22, 8, 0, 0, 6.2832);
+    ctx.fill();
+    if (guard && guard.delegado) {
+      ctx.strokeStyle = "rgba(242, 193, 78, 0.9)";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(footX, footY - 2, 26, 10, 0, 0, 6.2832);
+      ctx.stroke();
+    }
+    var bob = step ? 2 : 0;
+    ctx.drawImage(src, (base + step) * FW, 0, FW, FH, footX - FW / 2, footY - FH + 4 - bob, FW, FH);
+    if (guard && guard.mode === "chase") {
+      var bx = footX;
+      var by = footY - FH - 8;
+      ctx.fillStyle = "#ff3b3b";
+      ctx.beginPath();
+      ctx.arc(bx, by, 13, 0, 6.2832);
+      ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.font = "900 20px 'Barlow Condensed', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("!", bx, by + 1);
+    }
+  }
+
+  function draw(now) {
+    if (art && bg) return drawArt(now);
+    ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
+    drawFallback();
+  }
+
+  /* ---------- desenho reserva (formas simples, se a arte não carregar) ---------- */
+  function drawFallback() {
     for (var y = 0; y < rows; y++)
       for (var x = 0; x < cols; x++) {
         if (grid[y][x]) {
@@ -296,7 +652,7 @@
     game.last = now;
     if (game.state === "play") update(dt);
     if (game) {
-      draw();
+      draw(now);
       game.raf = requestAnimationFrame(loop);
     }
   }
@@ -404,18 +760,38 @@
       canvas = D.$("maze-canvas");
       ctx = canvas.getContext("2d");
       generate();
-      canvas.width = cols * CELL;
-      canvas.height = rows * CELL;
+      canvas.width = cols * T;
+      canvas.height = rows * T;
+      ctx.imageSmoothingEnabled = false;
       player = { x: 1.5 * CELL, y: 1.5 * CELL, r: CELL * 0.28 };
       spawnGuards(setup);
       held = { up: false, down: false, left: false, right: false };
       drag = null;
-      game = { state: "intro", time: cfg.timeLimit, speedMult: setup.speedMult, resolve: resolve, onEnd: onEnd, last: performance.now() };
+      art = null;
+      bg = null;
+      var current = { state: "loading", time: cfg.timeLimit, speedMult: setup.speedMult, resolve: resolve, onEnd: onEnd, last: performance.now() };
+      game = current;
       D.$("maze-guards").textContent = guards.length;
       D.$("maze-time").textContent = cfg.timeLimit;
       D.$("maze").hidden = false;
-      intro(setup);
-      game.raf = requestAnimationFrame(loop);
+      D.$("maze-overlay").innerHTML = "<p>Carregando o bairro…</p>";
+      // a arte carrega antes da partida; se falhar, segue com o desenho reserva (nunca trava)
+      loadArt().then(function (loaded) {
+        if (game !== current) return; // fechou enquanto carregava
+        art = loaded;
+        if (art) {
+          try {
+            buildBackground();
+          } catch (err) {
+            art = null;
+            bg = null;
+          }
+        }
+        current.state = "intro";
+        intro(setup);
+        current.last = performance.now();
+        current.raf = requestAnimationFrame(loop);
+      });
     });
   }
   function close() {
@@ -431,10 +807,14 @@
     held = { up: false, down: false, left: false, right: false };
   });
   bindPad();
+  // pré-carrega a arte do labirinto com a página já aberta (a partida espera por ela se precisar)
+  root.addEventListener("load", function () {
+    setTimeout(loadArt, 1500);
+  });
 
   /* leitura/ajuste do estado interno para testes automatizados (console/Playwright) */
   function debug() {
-    return { game: game, player: player, guards: guards, cols: cols, rows: rows, cell: CELL };
+    return { game: game, player: player, guards: guards, cols: cols, rows: rows, cell: CELL, scale: SCALE, art: !!(art && bg), grid: grid, sprites: art };
   }
 
   EDM.Maze = { play: play, close: close, debug: debug };

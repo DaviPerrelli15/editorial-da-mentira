@@ -378,17 +378,34 @@
       body: "<p>O jogo é salvo automaticamente a cada ação.</p>",
       actions: [
         { label: "Continuar jogando", kind: "primary" },
+        { label: "Score", kind: "secondary" },
         { label: "Como jogar", kind: "secondary" },
         { label: soundOn ? "Desligar som" : "Ligar som", kind: "secondary" },
         { label: "Sair para o menu", kind: "ghost" },
       ],
     }).then(function (i) {
-      if (i === 1) rules();
-      else if (i === 2) {
+      if (i === 1) scoreInfo();
+      else if (i === 2) rules();
+      else if (i === 3) {
         EDM.Audio.setEnabled(!soundOn);
         EDM.Storage.setSound(!soundOn);
         M.toast(soundOn ? "Som desligado." : "Som ligado.", null, soundOn ? "soundOff" : "soundOn");
-      } else if (i === 3) toMenu();
+      } else if (i === 4) toMenu();
+    });
+  }
+  /* Score = nível da sede × seguidores */
+  function scoreInfo() {
+    var level = state.property;
+    var followers = state.followers;
+    M.open({
+      icon: "badge",
+      title: "Score: " + U.formatInt(level * followers),
+      body:
+        "<p>O score junta o tamanho da sede com o tamanho do público:</p>" +
+        '<span class="formula">Score = nível da sede × número de seguidores</span>' +
+        '<span class="formula">Nível ' + level + " × " + U.formatInt(followers) + " seguidores = <b>" + U.formatInt(level * followers) + "</b></span>" +
+        "<p>Mude para uma sede maior ou ganhe seguidores para subir o score.</p>",
+      actions: [{ label: "Ok", kind: "primary" }],
     });
   }
 
