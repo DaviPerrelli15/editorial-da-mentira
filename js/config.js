@@ -86,28 +86,35 @@
        risk = pontos de atenção policial, repCost = reputação perdida.
        Notícia SEM adesivo tem risco zero (item 8).                                  */
     stickers: {
-      sensacionalismo: { profit: 1.1, viral: 1.2, risk: 4.5, repCost: 0 }, // Lucro 3 · Risco 3
+      sensacionalismo: { profit: 1.8, viral: 1.2, risk: 4.0, repCost: 0 }, // Lucro 3 · Risco 3
       "teoria-da-conspiracao": {
-        profit: 2,
+        profit: 2.2,
         viral: 1.3,
         risk: 4.5,
         repCost: 0,
       }, // Lucro 2 · Risco 3
-      "caca-clique": { profit: 1.2, viral: 1.35, risk: 4.5, repCost: 0 }, // Lucro 3 · Risco 3
+
+      "caca-clique": {
+        profit: 1.2,
+        viral: 1.35,
+        risk: 4.5,
+        repCost: 0,
+      }, // Lucro 3 · Risco 3
+
       "especialista-anonimo": {
         profit: 1,
         viral: 1.05,
-        risk: 1.5,
+        risk: 1.2,
         repCost: 0,
       }, // Lucro 3 · Risco 1
       "compartilhe-agora": { profit: 0.6, viral: 2.0, risk: 1, repCost: 1 }, // Lucro 1 · Viral 4
       "culpa-dos-alienigenas": {
-        profit: 0.8,
-        viral: 1.25,
-        risk: 1,
+        profit: 1.2,
+        viral: 2.0,
+        risk: 2.0,
         repCost: 3,
       }, // Lucro 2 · Reputação 3 (amarelo)
-      "cura-milagrosa": { profit: 1.6, viral: 1.15, risk: 2.5, repCost: 7 }, // Lucro 3 · Reputação 4 (vermelho)
+      "cura-milagrosa": { profit: 1.7, viral: 1.15, risk: 2.5, repCost: 7 }, // Lucro 3 · Reputação 4 (vermelho)
     },
     maxStickers: 3, // limite por manchete: mais que isso não cabe no jornal
 
@@ -202,7 +209,7 @@
       list: [
         {
           id: "internet",
-          base: 100,
+          base: 120,
           dueWeek: 1,
           cutAfter: 3,
           latePenalty: { viewsPct: -40 },
@@ -210,7 +217,7 @@
         { id: "aluguel", base: 480, dueWeek: 2, cutAfter: 4, latePenalty: {} }, // dia 10; despejo demora mais (processo)
         {
           id: "energia",
-          base: 170,
+          base: 180,
           dueWeek: 3,
           cutAfter: 3,
           latePenalty: { actions: -1 },
@@ -224,7 +231,7 @@
         }, // dia 20; o público sente o cheiro
         {
           id: "compras",
-          base: 280,
+          base: 300,
           dueWeek: 4,
           cutAfter: 2,
           latePenalty: { actions: -1 },
